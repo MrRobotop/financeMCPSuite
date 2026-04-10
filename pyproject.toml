@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "finance-mcp-suite"
+version = "0.1.0"
+description = "A suite of MCP servers exposing financial data: strategy metadata, PnL history, and risk attribution."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+dependencies = [
+    "mcp>=1.0.0",
+    "pydantic>=2.0.0",
+    "click>=8.1.0",
+    "numpy>=1.26.0",
+    "pandas>=2.1.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+finance-mcp = "cli.query:cli"
+finance-query = "cli.query:cli"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared*", "mcp_servers*", "cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
