@@ -18,14 +18,10 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from datetime import date
-from pathlib import Path
 from typing import Any
 
 logging.getLogger("mcp").setLevel(logging.WARNING)
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from mcp.server.fastmcp import FastMCP
 

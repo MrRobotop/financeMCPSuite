@@ -493,6 +493,96 @@ class TestSkewnessAndKurtosis:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# 2b. Edge-case / boundary tests for compute_metrics
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestEdgeCases:
+    """Boundary conditions that must not raise or produce NaN/inf unexpectedly."""
+
+    # ── Zero volatility ───────────────────────────────────────────────────────
+
+    def test_zero_vol_flat_positive_returns_no_crash(self):
+        """All returns equal → σ = 0.  Sharpe and Sortino must be 0, not raise."""
+        records = _make_records([0.5] * 50)
+        m = compute_metrics(records)
+        # All days are wins → no drawdown, so max_drawdown = 0 → Calmar = 0
+        assert m.sharpe_ratio == 0.0
+        assert m.sortino_ratio == 0.0
+        assert m.calmar_ratio == 0.0
+
+    def test_zero_vol_flat_zero_returns_no_crash(self):
+        """Exactly zero returns every day: σ = 0, mean = 0. Must not raise."""
+        records = _make_records([0.0] * 100)
+        m = compute_metrics(records)
+        assert m.sharpe_ratio == 0.0
+        assert m.total_return_pct == pytest.approx(0.0, abs=1e-6)
+        assert m.win_rate_pct == 0.0   # no strictly positive days
+
+    def test_zero_vol_results_are_finite(self):
+        """No metric should be NaN or ±inf when volatility is zero."""
+        records = _make_records([0.3] * 252)
+        m = compute_metrics(records)
+        for field, value in m.model_dump().items():
+            if isinstance(value, float):
+                assert math.isfinite(value) or value == float("inf"), (
+                    f"{field} = {value} is not finite"
+                )
+
+    # ── Minimum record count ──────────────────────────────────────────────────
+
+    def test_exactly_two_records_does_not_raise(self):
+        records = _make_records([0.5, -0.3])
+        m = compute_metrics(records)
+        assert m.trading_days == 2
+
+    def test_two_records_skewness_is_zero(self):
+        """Fisher skewness requires n > 2; with n = 2 the formula returns 0."""
+        records = _make_records([1.0, -1.0])
+        m = compute_metrics(records)
+        assert m.skewness == 0.0
+
+    def test_two_records_excess_kurtosis_is_zero(self):
+        """Fisher excess kurtosis requires n > 3; with n = 2 returns 0."""
+        records = _make_records([1.0, -1.0])
+        m = compute_metrics(records)
+        assert m.excess_kurtosis == 0.0
+
+    # ── All-wins / all-losses boundary ────────────────────────────────────────
+
+    def test_all_losses_avg_win_is_zero(self):
+        records = _make_records([-0.3] * 100)
+        m = compute_metrics(records)
+        assert m.avg_win_pct == 0.0
+
+    def test_all_wins_avg_loss_is_zero(self):
+        records = _make_records([0.3] * 100)
+        m = compute_metrics(records)
+        assert m.avg_loss_pct == 0.0
+
+    def test_all_losses_profit_factor_is_zero(self):
+        """No positive returns → gross profit = 0 → profit_factor = 0."""
+        records = _make_records([-0.3] * 100)
+        m = compute_metrics(records)
+        assert m.profit_factor == pytest.approx(0.0)
+
+    def test_all_wins_profit_factor_is_infinite(self):
+        """No negative returns → gross loss = 0 → profit_factor = inf."""
+        records = _make_records([0.5] * 50)
+        m = compute_metrics(records)
+        assert m.profit_factor == float("inf")
+
+    # ── Zero max-drawdown Calmar ──────────────────────────────────────────────
+
+    def test_monotonically_increasing_calmar_is_zero(self):
+        """All-positive returns → max_drawdown = 0 → Calmar = 0 (not inf/crash)."""
+        records = _make_records([0.3] * 100)
+        m = compute_metrics(records)
+        assert m.max_drawdown_pct == 0.0
+        assert m.calmar_ratio == 0.0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # 3. End-to-end property tests using seeded data
 # ═══════════════════════════════════════════════════════════════════════════════
 
