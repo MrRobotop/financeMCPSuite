@@ -37,13 +37,17 @@ FX_ID          = "FX_CARRY_G10_001"
 def tools():
     import mcp_servers.pnl_history.server as srv
     return {
-        "get_daily_pnl":          srv.get_daily_pnl,
-        "get_cumulative_pnl":     srv.get_cumulative_pnl,
+        "get_daily_pnl":           srv.get_daily_pnl,
+        "get_cumulative_pnl":      srv.get_cumulative_pnl,
         "get_performance_metrics": srv.get_performance_metrics,
-        "get_latest_pnl":         srv.get_latest_pnl,
-        "get_top_performers":     srv.get_top_performers,
-        "get_pnl_history":        srv.get_pnl_history,
-        "performance_summary":    srv.performance_summary,
+        "get_latest_pnl":          srv.get_latest_pnl,
+        "get_top_performers":      srv.get_top_performers,
+        "get_pnl_history":         srv.get_pnl_history,
+        "performance_summary":     srv.performance_summary,
+        "get_correlation_matrix":  srv.get_correlation_matrix,
+        "get_drawdown_periods":    srv.get_drawdown_periods,
+        "get_portfolio_metrics":   srv.get_portfolio_metrics,
+        "get_stress_test":         srv.get_stress_test,
     }
 
 
@@ -824,3 +828,377 @@ class TestLegacyTools:
         )
         data = json.loads(raw)
         assert "error" in data
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 5. P3 tool integration tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestCorrelationMatrix:
+    def test_returns_matrix_and_pairs(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID],
+        )
+        data = json.loads(raw)
+        assert "matrix" in data
+        assert "most_correlated" in data
+        assert "least_correlated" in data
+
+    def test_matrix_has_correct_ids(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID],
+        )
+        data = json.loads(raw)
+        assert set(data["strategies"]) == {MOM_ID, TREND_ID, FX_ID}
+
+    def test_diagonal_is_one(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID],
+        )
+        data = json.loads(raw)
+        for sid in data["strategies"]:
+            assert abs(data["matrix"][sid][sid] - 1.0) < 1e-6
+
+    def test_matrix_is_symmetric(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID],
+        )
+        data = json.loads(raw)
+        strats = data["strategies"]
+        for a in strats:
+            for b in strats:
+                assert abs(data["matrix"][a][b] - data["matrix"][b][a]) < 1e-6
+
+    def test_correlation_bounded(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID],
+        )
+        data = json.loads(raw)
+        for a in data["strategies"]:
+            for b in data["strategies"]:
+                assert -1.0 <= data["matrix"][a][b] <= 1.0
+
+    def test_all_strategies_when_no_ids_given(self, tools):
+        raw = tools["get_correlation_matrix"]()
+        data = json.loads(raw)
+        assert data["strategy_count"] == 20
+
+    def test_date_range_filter(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID],
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+        )
+        data = json.loads(raw)
+        assert data["start_date"] >= "2025-01-01"
+        assert data["end_date"] <= "2025-06-30"
+
+    def test_most_correlated_pairs_ordered(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID, HIGH_SHARPE_ID, LOW_SHARPE_ID],
+        )
+        data = json.loads(raw)
+        pairs = data["most_correlated"]
+        corrs = [p["correlation"] for p in pairs]
+        assert corrs == sorted(corrs, reverse=True)
+
+    def test_least_correlated_pairs_are_lower_than_most_correlated(self, tools):
+        """The least-correlated pairs should all be below the most-correlated pairs."""
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID, FX_ID, HIGH_SHARPE_ID, LOW_SHARPE_ID],
+        )
+        data = json.loads(raw)
+        most_corrs = [p["correlation"] for p in data["most_correlated"]]
+        least_corrs = [p["correlation"] for p in data["least_correlated"]]
+        assert max(least_corrs) <= min(most_corrs)
+
+    def test_single_strategy_returns_error(self, tools):
+        raw = tools["get_correlation_matrix"](strategy_ids=[MOM_ID])
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_invalid_date_returns_error(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID],
+            start_date="not-a-date",
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_trading_days_field_present(self, tools):
+        raw = tools["get_correlation_matrix"](
+            strategy_ids=[MOM_ID, TREND_ID],
+        )
+        data = json.loads(raw)
+        assert "trading_days" in data
+        assert data["trading_days"] > 0
+
+
+class TestDrawdownPeriods:
+    def test_returns_periods_array(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        assert "periods" in data
+        assert "total_episodes" in data
+
+    def test_total_episodes_matches_array_length(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        assert data["total_episodes"] == len(data["periods"])
+
+    def test_depth_pct_non_positive(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        for p in data["periods"]:
+            assert p["depth_pct"] <= 0.0, f"Positive depth: {p['depth_pct']}"
+
+    def test_min_depth_filter_applied(self, tools):
+        raw_1 = tools["get_drawdown_periods"](strategy_id=MOM_ID, min_depth_pct=1.0)
+        raw_5 = tools["get_drawdown_periods"](strategy_id=MOM_ID, min_depth_pct=5.0)
+        d1 = json.loads(raw_1)
+        d5 = json.loads(raw_5)
+        # Stricter filter should yield equal or fewer episodes
+        assert d5["total_episodes"] <= d1["total_episodes"]
+
+    def test_min_depth_filter_values(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID, min_depth_pct=3.0)
+        data = json.loads(raw)
+        for p in data["periods"]:
+            assert abs(p["depth_pct"]) >= 3.0
+
+    def test_deepest_pct_matches_deepest_period(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        if data["periods"]:
+            deepest_in_periods = min(p["depth_pct"] for p in data["periods"])
+            assert abs(data["deepest_pct"] - deepest_in_periods) < 1e-4
+
+    def test_period_fields_present(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        required = {"start_date", "trough_date", "depth_pct", "duration_days", "recovered"}
+        for p in data["periods"]:
+            for f in required:
+                assert f in p, f"Missing field '{f}'"
+
+    def test_recovered_false_has_null_recovery_date(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        for p in data["periods"]:
+            if not p["recovered"]:
+                assert p["recovery_date"] is None
+
+    def test_date_range_filter(self, tools):
+        raw = tools["get_drawdown_periods"](
+            strategy_id=MOM_ID,
+            start_date="2025-01-01",
+            end_date="2025-12-31",
+        )
+        data = json.loads(raw)
+        assert "periods" in data
+
+    def test_invalid_strategy_returns_error(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id="INVALID")
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_duration_days_positive(self, tools):
+        raw = tools["get_drawdown_periods"](strategy_id=MOM_ID)
+        data = json.loads(raw)
+        for p in data["periods"]:
+            assert p["duration_days"] > 0
+
+
+class TestPortfolioMetrics:
+    def test_two_strategy_portfolio_returns_metrics(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+        )
+        data = json.loads(raw)
+        assert "sharpe_ratio" in data
+        assert "holdings" in data
+
+    def test_holdings_length_matches_inputs(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID, TREND_ID],
+            weights=[0.4, 0.3, 0.3],
+        )
+        data = json.loads(raw)
+        assert len(data["holdings"]) == 3
+
+    def test_weights_normalised_to_one(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[2.0, 3.0],  # raw, should normalise to 0.4/0.6
+        )
+        data = json.loads(raw)
+        total = sum(h["weight"] for h in data["holdings"])
+        assert abs(total - 1.0) < 1e-4
+
+    def test_strategy_id_is_portfolio(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+        )
+        data = json.loads(raw)
+        assert data["strategy_id"] == "PORTFOLIO"
+
+    def test_max_drawdown_non_positive(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+        )
+        data = json.loads(raw)
+        assert data["max_drawdown_pct"] <= 0.0
+
+    def test_win_rate_between_0_and_100(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+        )
+        data = json.loads(raw)
+        assert 0.0 <= data["win_rate_pct"] <= 100.0
+
+    def test_mismatched_lengths_returns_error(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5],
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_unknown_strategy_returns_error(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, "INVALID_XYZ"],
+            weights=[0.5, 0.5],
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_negative_weight_returns_error(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, -0.5],
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_date_range_respected(self, tools):
+        raw = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+            start_date="2025-01-01",
+            end_date="2025-12-31",
+        )
+        data = json.loads(raw)
+        assert data["start_date"] >= "2025-01-01"
+        assert data["end_date"] <= "2025-12-31"
+
+    def test_risk_free_rate_affects_sharpe(self, tools):
+        raw0 = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+            risk_free_rate=0.0,
+        )
+        raw5 = tools["get_portfolio_metrics"](
+            strategy_ids=[MOM_ID, FX_ID],
+            weights=[0.5, 0.5],
+            risk_free_rate=0.05,
+        )
+        d0 = json.loads(raw0)
+        d5 = json.loads(raw5)
+        assert d0["sharpe_ratio"] != d5["sharpe_ratio"]
+
+
+class TestStressTest:
+    def test_returns_results_array(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        assert "results" in data
+        assert len(data["results"]) > 0
+
+    def test_results_have_required_fields(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        required = {"strategy_id", "cumulative_return_pct", "max_drawdown_pct", "trading_days"}
+        for r in data["results"]:
+            for f in required:
+                assert f in r, f"Missing field '{f}'"
+
+    def test_sorted_worst_to_best(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        rets = [r["cumulative_return_pct"] for r in data["results"]]
+        assert rets == sorted(rets)
+
+    def test_max_drawdown_non_positive(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        for r in data["results"]:
+            assert r["max_drawdown_pct"] <= 0.0
+
+    def test_subset_of_strategies(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+            strategy_ids=[MOM_ID, FX_ID, TREND_ID],
+        )
+        data = json.loads(raw)
+        ids = {r["strategy_id"] for r in data["results"]}
+        assert ids == {MOM_ID, FX_ID, TREND_ID}
+
+    def test_unknown_strategy_id_returns_error(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+            strategy_ids=["INVALID_XYZ"],
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_invalid_start_date_returns_error(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="not-a-date",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_start_after_end_returns_error(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-12-31",
+            end_date="2025-01-01",
+        )
+        data = json.loads(raw)
+        assert "error" in data
+
+    def test_date_bounds_in_response(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-08-01",
+            end_date="2025-08-31",
+        )
+        data = json.loads(raw)
+        assert "start_date" in data
+        assert "end_date" in data
+
+    def test_all_20_strategies_by_default(self, tools):
+        raw = tools["get_stress_test"](
+            start_date="2025-06-01",
+            end_date="2025-06-30",
+        )
+        data = json.loads(raw)
+        assert len(data["results"]) == 20

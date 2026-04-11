@@ -6,6 +6,7 @@ subprocesses are spawned during testing.
 """
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -135,7 +136,8 @@ class TestHelp:
         assert "finance-mcp" in result.output.lower() or "finance" in result.output.lower()
 
     @pytest.mark.parametrize("cmd", [
-        "list-strategies", "get-strategy", "get-pnl", "get-metrics", "get-risk"
+        "list-strategies", "get-strategy", "get-pnl", "get-metrics", "get-risk",
+        "get-correlation", "get-drawdowns", "get-portfolio", "stress-test",
     ])
     def test_subcommand_help(self, cmd):
         runner = CliRunner()
@@ -434,4 +436,455 @@ class TestGetRisk:
         runner = CliRunner(mix_stderr=False)
         with patch("cli.query._fetch", return_value=_ERROR_RESPONSE):
             result = runner.invoke(cli, ["get-risk", "INVALID"])
+        assert result.exit_code != 0
+
+
+# ── get-pnl --export csv ──────────────────────────────────────────────────────
+
+
+class TestGetPnlCsvExport:
+    def test_export_csv_produces_csv_output(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_PNL_RESPONSE):
+            result = runner.invoke(
+                cli, ["get-pnl", "EQLS_US_MOM_001", "--export", "csv"],
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        # CSV header row must be present
+        assert "date" in result.output
+        assert "return_pct" in result.output
+
+    def test_export_csv_contains_data_rows(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_PNL_RESPONSE):
+            result = runner.invoke(
+                cli, ["get-pnl", "EQLS_US_MOM_001", "--export", "csv"],
+                catch_exceptions=False,
+            )
+        assert "2026-04-04" in result.output
+        assert "2026-04-06" in result.output
+
+    def test_export_csv_all_records_present(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_PNL_RESPONSE):
+            result = runner.invoke(
+                cli, ["get-pnl", "EQLS_US_MOM_001", "--export", "csv"],
+                catch_exceptions=False,
+            )
+        # 3 records + 1 header line
+        lines = [l for l in result.output.strip().splitlines() if l]
+        assert len(lines) == 4
+
+
+# ── get-correlation ───────────────────────────────────────────────────────────
+
+_CORRELATION_RESPONSE = {
+    "strategies": ["EQLS_US_MOM_001", "FX_CARRY_G10_001", "FUT_RATES_TREND_001"],
+    "strategy_count": 3,
+    "trading_days": 820,
+    "start_date": "2023-01-02",
+    "end_date": "2026-04-08",
+    "matrix": {
+        "EQLS_US_MOM_001": {
+            "EQLS_US_MOM_001": 1.0,
+            "FX_CARRY_G10_001": 0.32,
+            "FUT_RATES_TREND_001": -0.15,
+        },
+        "FX_CARRY_G10_001": {
+            "EQLS_US_MOM_001": 0.32,
+            "FX_CARRY_G10_001": 1.0,
+            "FUT_RATES_TREND_001": 0.08,
+        },
+        "FUT_RATES_TREND_001": {
+            "EQLS_US_MOM_001": -0.15,
+            "FX_CARRY_G10_001": 0.08,
+            "FUT_RATES_TREND_001": 1.0,
+        },
+    },
+    "most_correlated": [
+        {"strategy_a": "EQLS_US_MOM_001", "strategy_b": "FX_CARRY_G10_001", "correlation": 0.32},
+    ],
+    "least_correlated": [
+        {"strategy_a": "EQLS_US_MOM_001", "strategy_b": "FUT_RATES_TREND_001", "correlation": -0.15},
+    ],
+}
+
+
+class TestGetCorrelation:
+    def test_renders_strategy_ids(self):
+        result = _run(["get-correlation"], fetch_return=_CORRELATION_RESPONSE)
+        assert result.exit_code == 0
+        assert "EQLS_US_MOM_001" in result.output
+
+    def test_renders_trading_days(self):
+        result = _run(["get-correlation"], fetch_return=_CORRELATION_RESPONSE)
+        assert "820" in result.output
+
+    def test_json_flag_produces_valid_json(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_CORRELATION_RESPONSE):
+            result = runner.invoke(cli, ["--json", "get-correlation"], catch_exceptions=False)
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["strategy_count"] == 3
+
+    def test_strategies_flag_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _CORRELATION_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["get-correlation", "--strategies", "EQLS_US_MOM_001,FX_CARRY_G10_001"],
+                catch_exceptions=False,
+            )
+        assert "strategy_ids" in captured["arguments"]
+        assert "EQLS_US_MOM_001" in captured["arguments"]["strategy_ids"]
+        assert "FX_CARRY_G10_001" in captured["arguments"]["strategy_ids"]
+
+    def test_date_flags_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _CORRELATION_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["get-correlation", "--start", "2025-01-01", "--end", "2025-12-31"],
+                catch_exceptions=False,
+            )
+        assert captured["arguments"]["start_date"] == "2025-01-01"
+        assert captured["arguments"]["end_date"] == "2025-12-31"
+
+    def test_server_error_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_ERROR_RESPONSE):
+            result = runner.invoke(cli, ["get-correlation"])
+        assert result.exit_code != 0
+
+
+# ── get-drawdowns ─────────────────────────────────────────────────────────────
+
+_DRAWDOWNS_RESPONSE = {
+    "strategy_id": "EQLS_US_MOM_001",
+    "total_episodes": 3,
+    "deepest_pct": -18.5,
+    "longest_days": 145,
+    "min_depth_filter_pct": 1.0,
+    "periods": [
+        {
+            "start_date": "2024-01-05",
+            "trough_date": "2024-03-21",
+            "recovery_date": "2024-06-12",
+            "depth_pct": -18.5,
+            "duration_days": 158,
+            "recovered": True,
+        },
+        {
+            "start_date": "2025-02-14",
+            "trough_date": "2025-03-10",
+            "recovery_date": "2025-04-22",
+            "depth_pct": -8.2,
+            "duration_days": 67,
+            "recovered": True,
+        },
+        {
+            "start_date": "2026-01-15",
+            "trough_date": "2026-02-28",
+            "recovery_date": None,
+            "depth_pct": -4.1,
+            "duration_days": 82,
+            "recovered": False,
+        },
+    ],
+}
+
+
+class TestGetDrawdowns:
+    def test_renders_strategy_id(self):
+        result = _run(["get-drawdowns", "EQLS_US_MOM_001"], fetch_return=_DRAWDOWNS_RESPONSE)
+        assert result.exit_code == 0
+        assert "EQLS_US_MOM_001" in result.output
+
+    def test_renders_episode_count(self):
+        result = _run(["get-drawdowns", "EQLS_US_MOM_001"], fetch_return=_DRAWDOWNS_RESPONSE)
+        assert "3" in result.output
+
+    def test_renders_start_date(self):
+        result = _run(["get-drawdowns", "EQLS_US_MOM_001"], fetch_return=_DRAWDOWNS_RESPONSE)
+        assert "2024-01-05" in result.output
+
+    def test_renders_depth(self):
+        result = _run(["get-drawdowns", "EQLS_US_MOM_001"], fetch_return=_DRAWDOWNS_RESPONSE)
+        assert "18.5" in result.output or "-18" in result.output
+
+    def test_json_flag_outputs_raw(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_DRAWDOWNS_RESPONSE):
+            result = runner.invoke(
+                cli, ["--json", "get-drawdowns", "EQLS_US_MOM_001"],
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["total_episodes"] == 3
+
+    def test_min_depth_flag_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _DRAWDOWNS_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli, ["get-drawdowns", "EQLS_US_MOM_001", "--min-depth", "5"],
+                catch_exceptions=False,
+            )
+        assert abs(captured["arguments"]["min_depth_pct"] - 5.0) < 1e-9
+
+    def test_strategy_id_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _DRAWDOWNS_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(cli, ["get-drawdowns", "EQLS_US_MOM_001"], catch_exceptions=False)
+        assert captured["arguments"]["strategy_id"] == "EQLS_US_MOM_001"
+
+    def test_server_error_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_ERROR_RESPONSE):
+            result = runner.invoke(cli, ["get-drawdowns", "INVALID"])
+        assert result.exit_code != 0
+
+
+# ── get-portfolio ─────────────────────────────────────────────────────────────
+
+_PORTFOLIO_RESPONSE = {
+    "strategy_id": "PORTFOLIO",
+    "start_date": "2023-01-02",
+    "end_date": "2026-04-08",
+    "trading_days": 820,
+    "total_return_pct": 32.1,
+    "annualised_return_pct": 9.6,
+    "annualised_volatility_pct": 8.3,
+    "sharpe_ratio": 1.157,
+    "sortino_ratio": 1.72,
+    "calmar_ratio": 0.88,
+    "max_drawdown_pct": -10.9,
+    "max_drawdown_duration_days": 112,
+    "current_drawdown_pct": -1.5,
+    "win_rate_pct": 54.2,
+    "avg_win_pct": 0.55,
+    "avg_loss_pct": -0.47,
+    "profit_factor": 1.41,
+    "skewness": -0.12,
+    "excess_kurtosis": 0.88,
+    "holdings": [
+        {"strategy_id": "EQLS_US_MOM_001", "weight": 0.5},
+        {"strategy_id": "FX_CARRY_G10_001", "weight": 0.5},
+    ],
+}
+
+
+def _portfolio_resp():
+    """Return a fresh deep copy of the portfolio response (avoids pop() mutation)."""
+    return copy.deepcopy(_PORTFOLIO_RESPONSE)
+
+
+class TestGetPortfolio:
+    def test_renders_portfolio_label(self):
+        result = _run(
+            ["get-portfolio", "--holdings", "EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5"],
+            fetch_return=_portfolio_resp(),
+        )
+        assert result.exit_code == 0
+        assert "PORTFOLIO" in result.output or "portfolio" in result.output.lower()
+
+    def test_renders_sharpe(self):
+        result = _run(
+            ["get-portfolio", "--holdings", "EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5"],
+            fetch_return=_portfolio_resp(),
+        )
+        assert "1.157" in result.output
+
+    def test_renders_holdings(self):
+        runner = CliRunner(mix_stderr=False, env={"COLUMNS": "200"})
+        with patch("cli.query._fetch", return_value=_portfolio_resp()):
+            result = runner.invoke(
+                cli,
+                ["get-portfolio", "--holdings", "EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5"],
+                catch_exceptions=False,
+            )
+        assert "EQLS_US_MOM_001" in result.output
+
+    def test_json_flag_outputs_raw(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_portfolio_resp()):
+            result = runner.invoke(
+                cli,
+                ["--json", "get-portfolio", "--holdings", "EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5"],
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["strategy_id"] == "PORTFOLIO"
+        assert parsed["sharpe_ratio"] == 1.157
+
+    def test_holdings_flag_parsed_and_sent(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _portfolio_resp()
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["get-portfolio", "--holdings", "EQLS_US_MOM_001:0.6,FX_CARRY_G10_001:0.4"],
+                catch_exceptions=False,
+            )
+        assert captured["arguments"]["strategy_ids"] == ["EQLS_US_MOM_001", "FX_CARRY_G10_001"]
+        assert abs(captured["arguments"]["weights"][0] - 0.6) < 1e-9
+        assert abs(captured["arguments"]["weights"][1] - 0.4) < 1e-9
+
+    def test_rf_flag_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _portfolio_resp()
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["get-portfolio", "--holdings", "EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5",
+                 "--rf", "0.04"],
+                catch_exceptions=False,
+            )
+        assert abs(captured["arguments"]["risk_free_rate"] - 0.04) < 1e-9
+
+    def test_invalid_holdings_format_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_portfolio_resp()):
+            result = runner.invoke(cli, ["get-portfolio", "--holdings", "BAD_FORMAT"])
+        assert result.exit_code != 0
+
+    def test_server_error_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_ERROR_RESPONSE):
+            result = runner.invoke(
+                cli, ["get-portfolio", "--holdings", "EQLS_US_MOM_001:1.0"]
+            )
+        assert result.exit_code != 0
+
+
+# ── stress-test ───────────────────────────────────────────────────────────────
+
+_STRESS_RESPONSE = {
+    "start_date": "2025-08-01",
+    "end_date": "2025-08-31",
+    "trading_days": 21,
+    "results": [
+        {
+            "strategy_id": "EQLS_US_MOM_001",
+            "name": "US Equity L/S Momentum v1",
+            "strategy_type": "equity",
+            "status": "live",
+            "cumulative_return_pct": -8.3,
+            "max_drawdown_pct": -10.1,
+            "trading_days": 21,
+        },
+        {
+            "strategy_id": "FUT_RATES_TREND_001",
+            "name": "Rates Trend CTA v1",
+            "strategy_type": "futures",
+            "status": "live",
+            "cumulative_return_pct": 3.2,
+            "max_drawdown_pct": -1.5,
+            "trading_days": 21,
+        },
+    ],
+}
+
+
+class TestStressTestCommand:
+    def test_renders_date_range(self):
+        result = _run(
+            ["stress-test", "--start", "2025-08-01", "--end", "2025-08-31"],
+            fetch_return=_STRESS_RESPONSE,
+        )
+        assert result.exit_code == 0
+        assert "2025-08-01" in result.output or "2025-08" in result.output
+
+    def test_renders_strategy_ids(self):
+        result = _run(
+            ["stress-test", "--start", "2025-08-01", "--end", "2025-08-31"],
+            fetch_return=_STRESS_RESPONSE,
+        )
+        assert "EQLS_US_MOM_001" in result.output
+
+    def test_json_flag_outputs_raw(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_STRESS_RESPONSE):
+            result = runner.invoke(
+                cli,
+                ["--json", "stress-test", "--start", "2025-08-01", "--end", "2025-08-31"],
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["start_date"] == "2025-08-01"
+        assert len(parsed["results"]) == 2
+
+    def test_start_end_flags_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _STRESS_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["stress-test", "--start", "2025-08-01", "--end", "2025-08-31"],
+                catch_exceptions=False,
+            )
+        assert captured["arguments"]["start_date"] == "2025-08-01"
+        assert captured["arguments"]["end_date"] == "2025-08-31"
+
+    def test_strategies_flag_passed_to_fetch(self):
+        runner = CliRunner(mix_stderr=False)
+        captured = {}
+        def fake_fetch(module, tool, arguments):
+            captured["arguments"] = arguments
+            return _STRESS_RESPONSE
+        with patch("cli.query._fetch", side_effect=fake_fetch):
+            runner.invoke(
+                cli,
+                ["stress-test", "--start", "2025-08-01", "--end", "2025-08-31",
+                 "--strategies", "EQLS_US_MOM_001,FX_CARRY_G10_001"],
+                catch_exceptions=False,
+            )
+        assert "strategy_ids" in captured["arguments"]
+        assert "EQLS_US_MOM_001" in captured["arguments"]["strategy_ids"]
+
+    def test_missing_start_flag_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        result = runner.invoke(cli, ["stress-test", "--end", "2025-08-31"])
+        assert result.exit_code != 0
+
+    def test_missing_end_flag_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        result = runner.invoke(cli, ["stress-test", "--start", "2025-08-01"])
+        assert result.exit_code != 0
+
+    def test_server_error_exits_nonzero(self):
+        runner = CliRunner(mix_stderr=False)
+        with patch("cli.query._fetch", return_value=_ERROR_RESPONSE):
+            result = runner.invoke(
+                cli, ["stress-test", "--start", "2025-08-01", "--end", "2025-08-31"]
+            )
         assert result.exit_code != 0

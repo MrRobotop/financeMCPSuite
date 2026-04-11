@@ -26,6 +26,8 @@ Examples
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import sys
@@ -655,7 +657,14 @@ def cmd_get_strategy(ctx: click.Context, strategy_id: str) -> None:
     default=30,
     show_default=True,
     metavar="N",
-    help="Maximum rows to display (0 = show all).",
+    help="Maximum rows to display (0 = show all).  Ignored when --export is set.",
+)
+@click.option(
+    "--export",
+    "export_fmt",
+    type=click.Choice(["csv"], case_sensitive=False),
+    default=None,
+    help="Export all records to stdout in the chosen format instead of rendering a table.",
 )
 @click.pass_context
 def cmd_get_pnl(
@@ -664,17 +673,20 @@ def cmd_get_pnl(
     start_date: str | None,
     end_date: str | None,
     rows: int,
+    export_fmt: str | None,
 ) -> None:
     """Show daily P&L for a strategy over a date range.
 
     By default the last --rows (30) trading days are shown.
     Specify --start / --end to constrain the window.  Use --rows 0 to show all.
+    Use --export csv to dump all records as CSV (ignores --rows).
 
     \b
     Examples:
       finance-mcp get-pnl EQLS_US_MOM_001
       finance-mcp get-pnl FUT_RATES_TREND_001 --start 2025-01-01 --end 2025-12-31
       finance-mcp get-pnl FX_CARRY_G10_001 --rows 0          # show everything
+      finance-mcp get-pnl EQLS_EM_MOM_001 --export csv > pnl.csv
       finance-mcp --json get-pnl EQLS_EM_MOM_001 --rows 5
     """
     args: dict[str, Any] = {"strategy_id": strategy_id}
@@ -686,6 +698,9 @@ def cmd_get_pnl(
     data = _fetch(_MOD_PNL, "get_daily_pnl", args)
     _check(data)
 
+    if export_fmt == "csv":
+        _export_pnl_csv(data)
+        return
     if ctx.obj.get("json"):
         click.echo(json.dumps(data, indent=2, default=str))
         return
@@ -807,6 +822,452 @@ def cmd_get_risk(
         click.echo(json.dumps(data, indent=2, default=str))
         return
     _render_risk(data)
+
+
+# ── CSV export ────────────────────────────────────────────────────────────────
+
+
+def _export_pnl_csv(data: dict[str, Any]) -> None:
+    """Write all P&L records as CSV to stdout."""
+    records = data.get("records", [])
+    if not records:
+        _die("No records to export.")
+    buf = io.StringIO()
+    writer = csv.DictWriter(
+        buf,
+        fieldnames=["date", "return_pct", "daily_pnl", "cumulative_pnl", "nav"],
+    )
+    writer.writeheader()
+    for r in records:
+        writer.writerow({k: r.get(k, "") for k in writer.fieldnames})
+    click.echo(buf.getvalue(), nl=False)
+
+
+# ── Render: get-correlation ───────────────────────────────────────────────────
+
+
+def _render_correlation(data: dict[str, Any]) -> None:
+    ids      = data.get("strategies", [])
+    n        = len(ids)
+    days     = data.get("trading_days", 0)
+    start    = data.get("start_date", "")
+    end      = data.get("end_date", "")
+    matrix   = data.get("matrix", {})
+    most     = data.get("most_correlated", [])
+    least    = data.get("least_correlated", [])
+
+    # Correlation heat-map table
+    table = Table(
+        show_header=True,
+        header_style="bold bright_white on grey23",
+        border_style="grey50",
+        show_lines=True,
+    )
+    table.add_column("", style="dim", no_wrap=True, min_width=22)
+    for sid in ids:
+        table.add_column(sid[:14], justify="center", no_wrap=True, min_width=7)
+
+    for a in ids:
+        row: list[Any] = [Text(a, style="bold")]
+        for b in ids:
+            c = matrix.get(a, {}).get(b, 0.0)
+            if a == b:
+                row.append(Text(" 1.000", style="dim"))
+            elif c >= 0.7:
+                row.append(Text(f"{c:+.3f}", style="bold red"))
+            elif c >= 0.3:
+                row.append(Text(f"{c:+.3f}", style="yellow"))
+            elif c <= -0.3:
+                row.append(Text(f"{c:+.3f}", style="bold green"))
+            else:
+                row.append(Text(f"{c:+.3f}"))
+        table.add_row(*row)
+
+    # Pairs summary
+    def _pairs_table(pairs: list[dict], title: str, color: str) -> Panel:
+        t = Table.grid(padding=(0, 2))
+        t.add_column(style="bold", no_wrap=True)
+        t.add_column(style="bold", no_wrap=True)
+        t.add_column(justify="right")
+        for p in pairs:
+            t.add_row(
+                p["strategy_a"],
+                p["strategy_b"],
+                Text(f"{p['correlation']:+.3f}", style=color),
+            )
+        return Panel(t, title=f"[bold]{title}[/]", border_style="grey50", padding=(0, 2))
+
+    console.print()
+    console.print(Rule("[bold]Return Correlation Matrix[/]", style="grey50"))
+    console.print(f"  [dim]{start} → {end}  ·  {days:,} common trading days  ·  {n} strategies[/]")
+    console.print()
+    console.print(table)
+    console.print()
+    console.print(Columns([
+        _pairs_table(most,  "Most Correlated (↑ concentration risk)", "red"),
+        _pairs_table(least, "Least Correlated (↑ diversification)",   "green"),
+    ], equal=True, expand=True))
+    console.print()
+
+
+# ── Render: get-drawdowns ─────────────────────────────────────────────────────
+
+
+def _render_drawdowns(data: dict[str, Any]) -> None:
+    sid      = data.get("strategy_id", "")
+    total    = data.get("total_episodes", 0)
+    deepest  = data.get("deepest_pct", 0.0)
+    longest  = data.get("longest_days", 0)
+    min_flt  = data.get("min_depth_filter_pct", 1.0)
+    periods  = data.get("periods", [])
+
+    if not periods:
+        console.print(f"[yellow]No drawdowns deeper than {min_flt}% found.[/yellow]")
+        return
+
+    table = Table(
+        show_header=True,
+        header_style="bold bright_white on grey23",
+        border_style="grey50",
+        show_lines=False,
+        row_styles=["", "on grey7"],
+    )
+    table.add_column("Start",     justify="center", no_wrap=True)
+    table.add_column("Trough",    justify="center", no_wrap=True)
+    table.add_column("Recovery",  justify="center", no_wrap=True)
+    table.add_column("Depth",     justify="right",  no_wrap=True)
+    table.add_column("Duration",  justify="right",  no_wrap=True)
+    table.add_column("Status",    justify="center", no_wrap=True)
+
+    for p in periods:
+        depth    = p.get("depth_pct", 0.0)
+        dur      = p.get("duration_days", 0)
+        rec_date = p.get("recovery_date") or "—"
+        recovered = p.get("recovered", False)
+
+        depth_style = "bold red" if depth < -15 else ("red" if depth < -5 else "yellow")
+        status_text = Text("recovered", style="green") if recovered else Text("ongoing", style="yellow")
+
+        table.add_row(
+            p.get("start_date", ""),
+            p.get("trough_date", ""),
+            rec_date,
+            Text(f"{depth:.2f}%", style=depth_style),
+            Text(f"{dur}d"),
+            status_text,
+        )
+
+    console.print()
+    console.print(Rule(f"[bold]Drawdown Periods — {sid}[/]", style="grey50"))
+    console.print(
+        f"  {total} episode(s)  ·  Deepest: [bold red]{deepest:.2f}%[/]  ·  "
+        f"Longest: [bold]{longest}[/] trading days  ·  "
+        f"[dim]min depth filter: {min_flt}%[/]"
+    )
+    console.print()
+    console.print(table)
+    console.print()
+
+
+# ── Render: get-portfolio ─────────────────────────────────────────────────────
+
+
+def _render_portfolio(data: dict[str, Any]) -> None:
+    holdings = data.pop("holdings", [])
+    # Render holdings breakdown first
+    console.print()
+    console.print(Rule("[bold]Portfolio Holdings[/]", style="grey50"))
+    t = Table.grid(padding=(0, 3))
+    t.add_column(style="bold", no_wrap=True)
+    t.add_column(justify="right")
+    for h in holdings:
+        t.add_row(h["strategy_id"], f"{h['weight']*100:.1f}%")
+    console.print(t)
+    # Reuse the single-strategy metrics renderer
+    data["strategy_id"] = "PORTFOLIO"
+    _render_metrics(data)
+
+
+# ── Render: stress-test ───────────────────────────────────────────────────────
+
+
+def _render_stress_test(data: dict[str, Any]) -> None:
+    start   = data.get("start_date", "")
+    end     = data.get("end_date", "")
+    days    = data.get("trading_days", 0)
+    results = data.get("results", [])
+
+    if not results:
+        console.print("[yellow]No data found for the requested window.[/yellow]")
+        return
+
+    table = Table(
+        show_header=True,
+        header_style="bold bright_white on grey23",
+        border_style="grey50",
+        show_lines=False,
+        row_styles=["", "on grey7"],
+    )
+    table.add_column("Strategy",     no_wrap=True, min_width=22, style="bold")
+    table.add_column("Type",         justify="center", no_wrap=True)
+    table.add_column("Status",       justify="center", no_wrap=True)
+    table.add_column("Cum. Return",  justify="right", no_wrap=True)
+    table.add_column("Max DD",       justify="right", no_wrap=True)
+
+    for r in results:
+        ret   = r.get("cumulative_return_pct", 0.0)
+        mdd   = r.get("max_drawdown_pct", 0.0)
+        table.add_row(
+            r.get("strategy_id", ""),
+            _type_badge(r.get("strategy_type", "")),
+            _status_badge(r.get("status", "")),
+            _pct(ret),
+            Text(f"{mdd:.2f}%", style="red" if mdd < -5 else ("yellow" if mdd < 0 else "green")),
+        )
+
+    worst = results[0].get("cumulative_return_pct", 0.0)
+    best  = results[-1].get("cumulative_return_pct", 0.0)
+
+    console.print()
+    console.print(Rule(f"[bold]Stress Test — {start} → {end}[/]", style="grey50"))
+    console.print(
+        f"  {days} trading days  ·  {len(results)} strategies  ·  "
+        f"Worst: [bold red]{worst:+.2f}%[/]  Best: [bold green]{best:+.2f}%[/]"
+    )
+    console.print()
+    console.print(table)
+    console.print()
+
+
+# ── Command: get-correlation ──────────────────────────────────────────────────
+
+
+@cli.command("get-correlation")
+@click.option(
+    "--strategies",
+    "strategy_list",
+    default=None,
+    metavar="ID,ID,...",
+    help="Comma-separated strategy IDs to include.  Defaults to all 20.",
+)
+@click.option("--start", "start_date", default=None, metavar="YYYY-MM-DD",
+              help="Start of window (ISO 8601).")
+@click.option("--end",   "end_date",   default=None, metavar="YYYY-MM-DD",
+              help="End of window (ISO 8601).")
+@click.pass_context
+def cmd_get_correlation(
+    ctx: click.Context,
+    strategy_list: str | None,
+    start_date: str | None,
+    end_date: str | None,
+) -> None:
+    """Show pairwise return correlations across strategies.
+
+    Outputs a correlation heat-map table and identifies the most and least
+    correlated pairs — useful for understanding concentration risk and
+    diversification opportunities.
+
+    \b
+    Examples:
+      finance-mcp get-correlation
+      finance-mcp get-correlation --strategies EQLS_US_MOM_001,FX_CARRY_G10_001,FUT_RATES_TREND_001
+      finance-mcp get-correlation --start 2025-01-01 --end 2025-12-31
+      finance-mcp --json get-correlation
+    """
+    args: dict[str, Any] = {}
+    if strategy_list:
+        args["strategy_ids"] = [s.strip() for s in strategy_list.split(",") if s.strip()]
+    if start_date:
+        args["start_date"] = start_date
+    if end_date:
+        args["end_date"] = end_date
+
+    data = _fetch(_MOD_PNL, "get_correlation_matrix", args)
+    _check(data)
+
+    if ctx.obj.get("json"):
+        click.echo(json.dumps(data, indent=2, default=str))
+        return
+    _render_correlation(data)
+
+
+# ── Command: get-drawdowns ────────────────────────────────────────────────────
+
+
+@cli.command("get-drawdowns")
+@click.argument("strategy_id")
+@click.option("--start", "start_date", default=None, metavar="YYYY-MM-DD",
+              help="Start of window (ISO 8601).")
+@click.option("--end",   "end_date",   default=None, metavar="YYYY-MM-DD",
+              help="End of window (ISO 8601).")
+@click.option(
+    "--min-depth",
+    default=1.0,
+    show_default=True,
+    metavar="PCT",
+    type=float,
+    help="Minimum drawdown depth (%) to include.  Filters out noise.",
+)
+@click.pass_context
+def cmd_get_drawdowns(
+    ctx: click.Context,
+    strategy_id: str,
+    start_date: str | None,
+    end_date: str | None,
+    min_depth: float,
+) -> None:
+    """List every drawdown episode for a strategy.
+
+    Each row shows when the drawdown started, when it troughed, when
+    (and if) it recovered, how deep it fell, and how long it lasted.
+
+    \b
+    Examples:
+      finance-mcp get-drawdowns EQLS_US_MOM_001
+      finance-mcp get-drawdowns FUT_RATES_TREND_001 --min-depth 5
+      finance-mcp get-drawdowns FX_CARRY_G10_001 --start 2024-01-01
+      finance-mcp --json get-drawdowns EQLS_US_MOM_001
+    """
+    args: dict[str, Any] = {
+        "strategy_id":   strategy_id,
+        "min_depth_pct": min_depth,
+    }
+    if start_date:
+        args["start_date"] = start_date
+    if end_date:
+        args["end_date"] = end_date
+
+    data = _fetch(_MOD_PNL, "get_drawdown_periods", args)
+    _check(data)
+
+    if ctx.obj.get("json"):
+        click.echo(json.dumps(data, indent=2, default=str))
+        return
+    _render_drawdowns(data)
+
+
+# ── Command: get-portfolio ────────────────────────────────────────────────────
+
+
+@cli.command("get-portfolio")
+@click.option(
+    "--holdings",
+    required=True,
+    metavar="ID:W,ID:W,...",
+    help=(
+        "Comma-separated strategy_id:weight pairs, e.g. "
+        "EQLS_US_MOM_001:0.4,FX_CARRY_G10_001:0.3,FUT_RATES_TREND_001:0.3"
+    ),
+)
+@click.option("--start", "start_date", default=None, metavar="YYYY-MM-DD",
+              help="Start of evaluation window (ISO 8601).")
+@click.option("--end",   "end_date",   default=None, metavar="YYYY-MM-DD",
+              help="End of evaluation window (ISO 8601).")
+@click.option("--rf", "risk_free_rate", default=0.0, show_default=True,
+              metavar="RATE", type=float,
+              help="Annualised risk-free rate as a decimal, e.g. 0.05 for 5%.")
+@click.pass_context
+def cmd_get_portfolio(
+    ctx: click.Context,
+    holdings: str,
+    start_date: str | None,
+    end_date: str | None,
+    risk_free_rate: float,
+) -> None:
+    """Compute performance metrics for a weighted basket of strategies.
+
+    Weights are normalised to sum to 1, so you can pass raw allocations
+    (e.g. 40:30:30) or fractions (0.4:0.3:0.3) — results are the same.
+
+    \b
+    Examples:
+      finance-mcp get-portfolio --holdings EQLS_US_MOM_001:0.5,FX_CARRY_G10_001:0.5
+      finance-mcp get-portfolio --holdings FUT_RATES_TREND_001:60,EQLS_US_MOM_001:40 --rf 0.04
+      finance-mcp get-portfolio --holdings EQLS_US_MOM_001:1,FX_CARRY_G10_001:1,FUT_RATES_TREND_001:1 --start 2025-01-01
+      finance-mcp --json get-portfolio --holdings EQLS_US_MOM_001:0.6,FX_CARRY_G10_001:0.4
+    """
+    # Parse holdings string
+    strategy_ids: list[str] = []
+    weights: list[float] = []
+    try:
+        for part in holdings.split(","):
+            sid, w = part.strip().rsplit(":", 1)
+            strategy_ids.append(sid.strip())
+            weights.append(float(w.strip()))
+    except ValueError:
+        _die("Invalid --holdings format. Expected ID:weight,ID:weight,...  e.g. EQLS_US_MOM_001:0.4,FX_CARRY_G10_001:0.6")
+
+    args: dict[str, Any] = {
+        "strategy_ids":   strategy_ids,
+        "weights":        weights,
+        "risk_free_rate": risk_free_rate,
+    }
+    if start_date:
+        args["start_date"] = start_date
+    if end_date:
+        args["end_date"] = end_date
+
+    data = _fetch(_MOD_PNL, "get_portfolio_metrics", args)
+    _check(data)
+
+    if ctx.obj.get("json"):
+        click.echo(json.dumps(data, indent=2, default=str))
+        return
+    _render_portfolio(data)
+
+
+# ── Command: stress-test ──────────────────────────────────────────────────────
+
+
+@cli.command("stress-test")
+@click.option(
+    "--start", "start_date",
+    required=True,
+    metavar="YYYY-MM-DD",
+    help="First day of the stress window (ISO 8601, required).",
+)
+@click.option(
+    "--end", "end_date",
+    required=True,
+    metavar="YYYY-MM-DD",
+    help="Last day of the stress window (ISO 8601, required).",
+)
+@click.option(
+    "--strategies",
+    "strategy_list",
+    default=None,
+    metavar="ID,ID,...",
+    help="Comma-separated strategy IDs.  Defaults to all 20.",
+)
+@click.pass_context
+def cmd_stress_test(
+    ctx: click.Context,
+    start_date: str,
+    end_date: str,
+    strategy_list: str | None,
+) -> None:
+    """Show how strategies performed during a specific date window.
+
+    Results are sorted worst-to-best by cumulative return, making it easy
+    to see which strategies held up and which didn't.
+
+    \b
+    Examples:
+      finance-mcp stress-test --start 2025-08-01 --end 2025-08-31
+      finance-mcp stress-test --start 2024-10-01 --end 2024-10-31 --strategies EQLS_US_MOM_001,FX_CARRY_G10_001
+      finance-mcp --json stress-test --start 2026-01-01 --end 2026-03-31
+    """
+    args: dict[str, Any] = {"start_date": start_date, "end_date": end_date}
+    if strategy_list:
+        args["strategy_ids"] = [s.strip() for s in strategy_list.split(",") if s.strip()]
+
+    data = _fetch(_MOD_PNL, "get_stress_test", args)
+    _check(data)
+
+    if ctx.obj.get("json"):
+        click.echo(json.dumps(data, indent=2, default=str))
+        return
+    _render_stress_test(data)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
