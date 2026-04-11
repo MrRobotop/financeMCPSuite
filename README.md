@@ -1,6 +1,6 @@
 # Finance MCP Suite
 
-> **Built by Rishabh Patil · Co-authored with [Claude](https://claude.ai) (Anthropic)**
+> **Built by Rishabh Patil **
 
 A collection of three [Model Context Protocol](https://modelcontextprotocol.io/) servers that expose financial strategy data — metadata, P&L history, and risk attribution — to any MCP-compatible client (Claude Desktop, Claude Code, custom agents, or the bundled CLI).
 
@@ -451,8 +451,8 @@ See [`QA_LOG.md`](QA_LOG.md) for 9 real questions answered by the running MCP se
 
 ## Authors
 
-**Rishabh Patil** — design, architecture, and product direction
-**Claude (Anthropic)** — co-author; implementation, tests, and documentation
+**Rishabh Patil** — design, architecture, co-implementation, tests, documentation and product direction
+**Claude (Anthropic)** — co-implementation
 
 ---
 
