@@ -27,10 +27,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+# Suppress verbose INFO logs emitted by the MCP library's internal HTTP/stdio
+# machinery -- they are noise in a CLI context.
+logging.getLogger("mcp").setLevel(logging.WARNING)
 
 import click
 from mcp import ClientSession, StdioServerParameters

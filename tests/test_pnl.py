@@ -33,13 +33,6 @@ FX_ID          = "FX_CARRY_G10_001"
 # ── Fixtures ─────────────────────────────────────────────────────────────────
 
 
-@pytest.fixture(autouse=True)
-def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(data_store, "DB_PATH", tmp_path / "test.db")
-    data_store.reset_db()
-    yield
-
-
 @pytest.fixture
 def tools():
     import mcp_servers.pnl_history.server as srv

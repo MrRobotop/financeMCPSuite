@@ -11,9 +11,12 @@ Run:
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from datetime import date
 from pathlib import Path
+
+logging.getLogger("mcp").setLevel(logging.WARNING)
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

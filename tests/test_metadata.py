@@ -16,14 +16,6 @@ from shared.models import Strategy
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
 
-@pytest.fixture(autouse=True)
-def fresh_db(tmp_path, monkeypatch):
-    """Redirect the data store to a temp DB for every test."""
-    monkeypatch.setattr(data_store, "DB_PATH", tmp_path / "test.db")
-    data_store.reset_db()
-    yield
-
-
 @pytest.fixture
 def tools():
     """Import tool functions directly from the server module."""
